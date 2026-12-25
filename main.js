@@ -10,6 +10,16 @@ const DEFAULT_STATE = {
   valueSeconds: 0
 }
 
+// How often the server's display and timer lists are re-read. The server only
+// pushes timer state over WebSocket, not display assignments, so following a
+// change made elsewhere (e.g. its /remote-displays page) means polling.
+const LIST_POLL_MS = 2000
+const REQUEST_TIMEOUT_MS = 5000
+
+// Dropdown value for "show no timer". Not an empty string, so that an unset
+// option or an empty variable can't blank a display by accident.
+const NO_TIMER = '__none__'
+
 function pad2(n) {
   return String(n).padStart(2, '0')
 }
@@ -54,6 +64,13 @@ class BroadcastTimerInstance extends InstanceBase {
     // value would sit frozen at whatever it was when the timer started.
     this.anchorValueSeconds = 0
     this.anchorAtMs = Date.now()
+    // Every display and timer the server knows about, not just this
+    // connection's own timer -- see refreshLists().
+    this.screens = []
+    this.timers = []
+    this.pollTimer = null
+    // Bumped whenever an in-flight poll's answer would be out of date.
+    this.listGeneration = 0
   }
 
   async init(config) {
@@ -67,12 +84,14 @@ class BroadcastTimerInstance extends InstanceBase {
     this.startBlinkTimer()
     this.startTickTimer()
     this.connect()
+    this.startListPolling()
   }
 
   async destroy() {
     this.destroyed = true
     this.stopBlinkTimer()
     this.stopTickTimer()
+    this.stopListPolling()
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
@@ -87,12 +106,20 @@ class BroadcastTimerInstance extends InstanceBase {
   async configUpdated(config) {
     this.config = config
     this.reconnectDelay = 1000
+    // A retry still pending from the old settings would otherwise open a
+    // second connection beside the one made below.
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
     if (this.ws) {
       this.ws.removeAllListeners()
       this.ws.close()
       this.ws = null
     }
     this.connect()
+    this.applyLists([], []) // may be a different server now
+    this.startListPolling()
   }
 
   getConfigFields() {
@@ -151,11 +178,15 @@ class BroadcastTimerInstance extends InstanceBase {
     return `ws://${host}:${port}/ws?timer=${encodeURIComponent(timerId)}`
   }
 
-  restBaseUrl() {
+  apiUrl() {
     const host = (this.config && this.config.host) || '127.0.0.1'
     const port = (this.config && this.config.port) || '3000'
+    return `http://${host}:${port}/api`
+  }
+
+  restBaseUrl() {
     const timerId = (this.config && this.config.timerId) || 'timer1'
-    return `http://${host}:${port}/api/timers/${encodeURIComponent(timerId)}`
+    return `${this.apiUrl()}/timers/${encodeURIComponent(timerId)}`
   }
 
   // Fire-and-log a POST to one of the server's action endpoints (the same
@@ -178,6 +209,151 @@ class BroadcastTimerInstance extends InstanceBase {
     } catch (e) {
       this.log('warn', `${path} failed: ${e.message}`)
     }
+  }
+
+  startListPolling() {
+    this.stopListPolling()
+    const generation = this.listGeneration
+    const poll = async () => {
+      await this.refreshLists()
+      // Chained rather than setInterval, so a slow server never has several
+      // polls stacked up against it.
+      if (this.pollGeneration === generation) this.pollTimer = setTimeout(poll, LIST_POLL_MS)
+    }
+    this.pollGeneration = generation
+    poll()
+  }
+
+  stopListPolling() {
+    if (this.pollTimer) clearTimeout(this.pollTimer)
+    this.pollTimer = null
+    this.pollGeneration = null
+    this.listGeneration++
+  }
+
+  // Failures are quiet and keep the last known lists: the WebSocket already
+  // reports a lost server through the connection status, and a server too old
+  // to have displays simply leaves the dropdowns empty.
+  async refreshLists() {
+    const generation = this.listGeneration
+    const getList = async (path) => {
+      const res = await fetch(`${this.apiUrl()}${path}`, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const list = await res.json()
+      if (!Array.isArray(list)) throw new Error('not a list')
+      return list
+    }
+    try {
+      const [screens, timers] = await Promise.all([getList('/screens'), getList('/timers')])
+      if (generation === this.listGeneration) this.applyLists(screens, timers)
+    } catch (e) {
+      this.log('debug', `Reading displays failed: ${e.message}`)
+    }
+  }
+
+  applyLists(screens, timers) {
+    const names = (list) => JSON.stringify(list.map((x) => [x.id, x.name]))
+    const definitionsChanged = names(screens) !== names(this.screens) || names(timers) !== names(this.timers)
+    this.screens = screens
+    this.timers = timers
+    // Redefining is what refreshes the dropdowns, but is too heavy to do on
+    // every poll.
+    if (definitionsChanged) {
+      this.updateVariableDefinitions()
+      this.updateFeedbackDefinitions()
+      this.updateActionDefinitions()
+      this.updatePresetDefinitions()
+    }
+    this.updateScreenVariableValues()
+    this.checkFeedbacks('screenTimer')
+  }
+
+  async assignScreen(screenId, timerId) {
+    // The server creates a display for any id it is sent, so a typo would
+    // leave a phantom one in its list. Only send ids it already knows.
+    if (!this.screens.some((s) => s.id === screenId)) await this.refreshLists()
+    if (!this.screens.some((s) => s.id === screenId)) {
+      this.log('warn', `Set display's timer failed: no display "${screenId}" on the server`)
+      return
+    }
+    if (!timerId) {
+      this.log('warn', "Set display's timer failed: no timer chosen")
+      return
+    }
+    try {
+      const res = await fetch(`${this.apiUrl()}/screens/${encodeURIComponent(screenId)}/assign`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ timerId: timerId === NO_TIMER ? null : timerId }),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+      })
+      if (!res.ok) {
+        const text = await res.text().catch(() => '')
+        this.log('warn', `Set display's timer failed: HTTP ${res.status} ${text}`)
+        return
+      }
+      const updated = await res.json()
+      // Light the button now instead of at the next poll, and drop any poll
+      // already in flight, which may have been answered before this change.
+      this.listGeneration++
+      this.applyLists(this.screens.map((s) => (s.id === updated.id ? updated : s)), this.timers)
+    } catch (e) {
+      this.log('warn', `Set display's timer failed: ${e.message}`)
+    }
+  }
+
+  screenLabel(screen) {
+    return screen.name || screen.id
+  }
+
+  timerLabel(timer) {
+    return timer.name || timer.id
+  }
+
+  screenTimerName(screen) {
+    if (!screen.assignedTimerId) return 'None'
+    const timer = this.timers.find((t) => t.id === screen.assignedTimerId)
+    return timer ? this.timerLabel(timer) : screen.assignedTimerId
+  }
+
+  // Built from the display's id, not its name, so renaming a display doesn't
+  // break buttons. Variable ids allow fewer characters than display ids do.
+  screenVariableId(screen) {
+    return `display_${String(screen.id).replace(/[^A-Za-z0-9_-]/g, '_')}_timer`
+  }
+
+  updateScreenVariableValues() {
+    if (this.screens.length === 0) return
+    this.setVariableValues(
+      Object.fromEntries(this.screens.map((s) => [this.screenVariableId(s), this.screenTimerName(s)]))
+    )
+  }
+
+  // Shared by the action and the feedback. Custom values are allowed so that
+  // the options can be a variable, and so that a saved button stays valid
+  // while the server is offline and the lists are empty.
+  screenTimerOptions() {
+    const withId = (label, id) => (label === id ? id : `${label} (${id})`)
+    const screens = this.screens.map((s) => ({ id: s.id, label: withId(this.screenLabel(s), s.id) }))
+    const timers = this.timers.map((t) => ({ id: t.id, label: withId(this.timerLabel(t), t.id) }))
+    return [
+      {
+        type: 'dropdown',
+        id: 'screen',
+        label: 'Display',
+        default: screens.length > 0 ? screens[0].id : '',
+        choices: screens,
+        allowCustom: true
+      },
+      {
+        type: 'dropdown',
+        id: 'timer',
+        label: 'Timer',
+        default: timers.length > 0 ? timers[0].id : '',
+        choices: [...timers, { id: NO_TIMER, label: 'None' }],
+        allowCustom: true
+      }
+    ]
   }
 
   connect() {
@@ -294,7 +470,10 @@ class BroadcastTimerInstance extends InstanceBase {
       mode: { name: 'Mode (clock or timer)' },
       running: { name: 'Running (yes/no)' },
       direction: { name: 'Direction (up/down)' },
-      expired: { name: 'Expired (yes/no)' }
+      expired: { name: 'Expired (yes/no)' },
+      ...Object.fromEntries(
+        this.screens.map((s) => [this.screenVariableId(s), { name: `Timer shown on display: ${this.screenLabel(s)}` }])
+      )
     })
   }
 
@@ -437,6 +616,17 @@ class BroadcastTimerInstance extends InstanceBase {
           }
         ],
         callback: (feedback) => this.state.direction === feedback.options.direction
+      },
+      screenTimer: {
+        type: 'boolean',
+        name: 'Display is showing timer...',
+        description: 'True when the selected display is set to the selected timer, wherever it was set from. Works for any display and timer on the server, not just this connection\'s own timer.',
+        defaultStyle: { bgcolor: combineRgb(45, 74, 99), color: combineRgb(255, 255, 255) },
+        options: this.screenTimerOptions(),
+        callback: (feedback) => {
+          const screen = this.screens.find((s) => s.id === feedback.options.screen)
+          return !!screen && (screen.assignedTimerId || NO_TIMER) === feedback.options.timer
+        }
       }
     })
   }
@@ -540,6 +730,12 @@ class BroadcastTimerInstance extends InstanceBase {
         description: "Change the timer's display name -- shown as the name header on /display and in this connection's `name` variable",
         options: [{ type: 'textinput', id: 'name', label: 'Name', default: '' }],
         callback: async (action) => this.postCommand('/name', { name: action.options.name })
+      },
+      setScreenTimer: {
+        name: "Set display's timer",
+        description: "Change which timer a display shows, straight away. Works for any display on the server's /remote-displays page and any timer, not just this connection's own timer.",
+        options: this.screenTimerOptions(),
+        callback: async (action) => this.assignScreen(action.options.screen, action.options.timer)
       }
     })
   }
@@ -803,6 +999,32 @@ class BroadcastTimerInstance extends InstanceBase {
       feedbacks: []
     }
 
+    // --- Displays: one button per timer for each display on the server. Each
+    // switches the display and lights up while that timer is on it.
+    const screenSections = this.screens.map((screen) => {
+      const choices = [
+        ...this.timers.map((t) => ({ id: t.id, label: this.timerLabel(t) })),
+        { id: NO_TIMER, label: 'None' }
+      ]
+      const definitions = choices.map((timer) => {
+        const presetId = `act_screen_${JSON.stringify([screen.id, timer.id])}`
+        const options = { screen: screen.id, timer: timer.id }
+        presets[presetId] = {
+          ...actionOnly('setScreenTimer', options),
+          name: `${this.screenLabel(screen)}: ${timer.label}`,
+          style: {
+            text: `${this.screenLabel(screen)}\n${timer.label}`,
+            size: 14,
+            color: combineRgb(255, 255, 255),
+            bgcolor: combineRgb(20, 20, 20)
+          },
+          feedbacks: [{ feedbackId: 'screenTimer', options, style: colors.visible }]
+        }
+        return presetId
+      })
+      return { id: `display-${screen.id}`, name: `Display: ${this.screenLabel(screen)}`, definitions }
+    })
+
     const structure = [
       {
         id: 'knobs',
@@ -837,7 +1059,8 @@ class BroadcastTimerInstance extends InstanceBase {
         id: 'quick-set',
         name: 'Quick Set',
         definitions: [...quickSets.map((q) => q.id), 'act_adjust_plus', 'act_adjust_minus']
-      }
+      },
+      ...screenSections
     ]
 
     this.setPresetDefinitions(structure, presets)
