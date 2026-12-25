@@ -15,7 +15,8 @@ own `/control/:id` web page, or several Companion instances at once.
 ## Setup
 
 One module instance watches one timer. If you have multiple timers, add one
-instance per timer. For each instance, set:
+instance per timer. (Switching which timer a *display* shows is the exception:
+any one instance can do that for every display and timer on the server.) For each instance, set:
 
 - **Server host / IP** — the machine running the broadcast-timer server
 - **Server port** — default `3000`
@@ -45,6 +46,7 @@ instance per timer. For each instance, set:
 | `running` | `yes` | `yes` or `no` |
 | `direction` | `down` | `up` or `down` |
 | `expired` | `no` | `yes` once a countdown hits zero, until reset |
+| `display_<id>_timer` | `Timer 1` | Name of the timer shown on that display, or `None`. One per display on the server. `<id>` is the display's id, with anything other than letters, digits, `-` and `_` replaced by `_` |
 
 For a segmented scoreboard-style display across several buttons, the
 per-digit variables already compose to whatever width you need — use
@@ -73,6 +75,18 @@ won't sit frozen between those events.
 | **Show timer** | — | Display shows the timer (mode = timer) |
 | **Hide timer** | — | Display goes back to clock-only |
 | **Set name** | Name (text) | Changes the timer's display name -- shown as the name header on `/display` and in the `name` variable |
+| **Set display's timer** | Display, Timer (or None) | Changes which timer a display shows, straight away — see *Switching displays* below |
+
+## Switching displays
+
+**Set display's timer** works on the displays listed on the server's
+`/remote-displays` page. The Display and Timer dropdowns are filled from the
+server and cover all of its displays and timers, not just this connection's
+own timer. Both also accept a typed id or a variable.
+
+The module re-reads the lists every 2 seconds, so buttons also follow changes
+made elsewhere, such as on the `/remote-displays` page. A display opened at a
+fixed `/display/<timer>` address isn't on that page and can't be switched.
 
 ## Knobs (rotary encoders)
 
@@ -99,6 +113,8 @@ server's next state push.
   showing the timer rather than clock-only
 - **Direction is...** — true when the timer's direction matches the
   selected option (Up/Down)
+- **Display is showing timer...** — true when the selected display is set to
+  the selected timer (or to None)
 
 ## Presets
 
@@ -124,3 +140,6 @@ hand:
 - **Quick Set** — Set 1:00, Set 5:00, Set 10:00 as starting points for common
   segment lengths. Duplicate and edit a button's Hours/Minutes/Seconds
   options for other durations.
+- **Display: _name_** — one section per display on the server, with a button
+  for each timer plus None. Pressing one switches that display; it lights up
+  blue while that timer is on it.
